@@ -70,6 +70,7 @@ export interface Config {
     autosave: Autosave;
     pages: Page;
     posts: Post;
+    restricted: Restricted;
     'server-components': ServerComponent;
     simple: Simple;
     'simple-with-versions': SimpleWithVersion;
@@ -85,6 +86,7 @@ export interface Config {
     autosave: AutosaveSelect<false> | AutosaveSelect<true>;
     pages: PagesSelect<false> | PagesSelect<true>;
     posts: PostsSelect<false> | PostsSelect<true>;
+    restricted: RestrictedSelect<false> | RestrictedSelect<true>;
     'server-components': ServerComponentsSelect<false> | ServerComponentsSelect<true>;
     simple: SimpleSelect<false> | SimpleSelect<true>;
     'simple-with-versions': SimpleWithVersionsSelect<false> | SimpleWithVersionsSelect<true>;
@@ -104,12 +106,14 @@ export interface Config {
     'autosave-global': AutosaveGlobal;
     'global-with-versions': GlobalWithVersion;
     menu: Menu;
+    'restricted-global': RestrictedGlobal;
   };
   globalsSelect: {
     admin: AdminSelect<false> | AdminSelect<true>;
     'autosave-global': AutosaveGlobalSelect<false> | AutosaveGlobalSelect<true>;
     'global-with-versions': GlobalWithVersionsSelect<false> | GlobalWithVersionsSelect<true>;
     menu: MenuSelect<false> | MenuSelect<true>;
+    'restricted-global': RestrictedGlobalSelect<false> | RestrictedGlobalSelect<true>;
   };
   locale: null;
   widgets: {
@@ -191,6 +195,45 @@ export interface Post {
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "restricted".
+ */
+export interface Restricted {
+  id: string;
+  text?: string | null;
+  owner?: (string | null) | User;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "users".
+ */
+export interface User {
+  id: string;
+  name?: string | null;
+  roles?: ('is_user' | 'is_admin')[] | null;
+  updatedAt: string;
+  createdAt: string;
+  email: string;
+  resetPasswordToken?: string | null;
+  resetPasswordExpiration?: string | null;
+  salt?: string | null;
+  hash?: string | null;
+  resetPasswordRequestedAt?: string | null;
+  loginAttempts?: number | null;
+  lockUntil?: string | null;
+  sessions?:
+    | {
+        id: string;
+        createdAt?: string | null;
+        expiresAt: string;
+      }[]
+    | null;
+  password?: string | null;
+  collection: 'users';
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
  * via the `definition` "server-components".
  */
 export interface ServerComponent {
@@ -250,34 +293,6 @@ export interface Test {
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema
- * via the `definition` "users".
- */
-export interface User {
-  id: string;
-  name?: string | null;
-  roles?: ('is_user' | 'is_admin')[] | null;
-  updatedAt: string;
-  createdAt: string;
-  email: string;
-  resetPasswordToken?: string | null;
-  resetPasswordExpiration?: string | null;
-  salt?: string | null;
-  hash?: string | null;
-  resetPasswordRequestedAt?: string | null;
-  loginAttempts?: number | null;
-  lockUntil?: string | null;
-  sessions?:
-    | {
-        id: string;
-        createdAt?: string | null;
-        expiresAt: string;
-      }[]
-    | null;
-  password?: string | null;
-  collection: 'users';
-}
-/**
- * This interface was referenced by `Config`'s JSON-Schema
  * via the `definition` "payload-kv".
  */
 export interface PayloadKv {
@@ -307,6 +322,10 @@ export interface PayloadLockedDocument {
     | ({
         relationTo: 'posts';
         value: string | Post;
+      } | null)
+    | ({
+        relationTo: 'restricted';
+        value: string | Restricted;
       } | null)
     | ({
         relationTo: 'server-components';
@@ -402,6 +421,16 @@ export interface PostsSelect<T extends boolean = true> {
   updatedAt?: T;
   createdAt?: T;
   _status?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "restricted_select".
+ */
+export interface RestrictedSelect<T extends boolean = true> {
+  text?: T;
+  owner?: T;
+  updatedAt?: T;
+  createdAt?: T;
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema
@@ -553,6 +582,16 @@ export interface Menu {
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "restricted-global".
+ */
+export interface RestrictedGlobal {
+  id: string;
+  text?: string | null;
+  updatedAt?: string | null;
+  createdAt?: string | null;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
  * via the `definition` "admin_select".
  */
 export interface AdminSelect<T extends boolean = true> {
@@ -589,6 +628,16 @@ export interface GlobalWithVersionsSelect<T extends boolean = true> {
  */
 export interface MenuSelect<T extends boolean = true> {
   globalText?: T;
+  updatedAt?: T;
+  createdAt?: T;
+  globalType?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "restricted-global_select".
+ */
+export interface RestrictedGlobalSelect<T extends boolean = true> {
+  text?: T;
   updatedAt?: T;
   createdAt?: T;
   globalType?: T;
