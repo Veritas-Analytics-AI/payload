@@ -2985,6 +2985,8 @@ describe('Access Control', () => {
     let adminUser: User
     let publicUser: PublicUser
     let lockedDocument: PayloadLockedDocument
+    // A lock is read only by a user who may update its document, and no one may update a post here
+    let unrestrictedDocumentID: number | string
 
     beforeAll(async () => {
       const adminLogin = await payload.login({
@@ -3005,6 +3007,14 @@ describe('Access Control', () => {
 
       adminUser = adminLogin.user!
       publicUser = publicLogin.user!
+
+      unrestrictedDocumentID = (
+        await payload.create({ collection: unrestrictedSlug, data: { name: 'locked' } })
+      ).id
+    })
+
+    afterAll(async () => {
+      await payload.delete({ id: unrestrictedDocumentID, collection: unrestrictedSlug })
     })
 
     beforeEach(async () => {
@@ -3012,8 +3022,8 @@ describe('Access Control', () => {
         collection: lockedDocumentsSlug,
         data: {
           document: {
-            relationTo: slug,
-            value: post1.id,
+            relationTo: unrestrictedSlug,
+            value: unrestrictedDocumentID,
           },
           user: {
             relationTo: 'users',
