@@ -216,6 +216,19 @@ export const deleteOperation = async <
         }
 
         // /////////////////////////////////////
+        // Delete Preferences
+        // /////////////////////////////////////
+
+        // Before the document: deleting it on a SQL database also deletes the relationship rows that
+        // find its preferences.
+        await deleteUserPreferences({
+          collectionConfig,
+          ids: [id],
+          payload,
+          req,
+        })
+
+        // /////////////////////////////////////
         // Delete document
         // /////////////////////////////////////
 
@@ -326,17 +339,6 @@ export const deleteOperation = async <
     } else {
       awaitedDocs = await Promise.all(docs.map((doc) => deleteDocument({ doc })))
     }
-
-    // /////////////////////////////////////
-    // Delete Preferences
-    // /////////////////////////////////////
-
-    await deleteUserPreferences({
-      collectionConfig,
-      ids: docs.map(({ id }) => id),
-      payload,
-      req,
-    })
 
     let result = {
       docs: awaitedDocs.filter(Boolean),
