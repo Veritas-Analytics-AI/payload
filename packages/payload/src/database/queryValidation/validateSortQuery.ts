@@ -2,7 +2,9 @@ import type { SanitizedCollectionConfig } from '../../collections/config/types.j
 import type { FlattenedField } from '../../fields/config/types.js'
 import type { SanitizedGlobalConfig } from '../../globals/config/types.js'
 import type { PayloadRequest, Sort, Where } from '../../types/index.js'
+import type { EntityPolicies } from './types.js'
 
+import { QueryError } from '../../errors/QueryError.js'
 import { getLocalizedPaths } from '../getLocalizedPaths.js'
 import { validateQueryPaths } from './validateQueryPaths.js'
 
@@ -41,6 +43,9 @@ export const validateSortQuery = async ({
   const fields = versionFields || (globalConfig || collectionConfig).flattenedFields
   const sortFields = Array.isArray(sort) ? sort : [sort]
   const where: Where = {}
+  // The database sorts by a related document's field whether or not the user can read that document,
+  // so a sort through a collection the user can read only part of ranks by documents they can't read.
+  const relatedSorts: { collectionSlug: string; path: string }[] = []
 
   for (const sortField of sortFields) {
     const path = sortField.replace(/^-/, '').replace(/__/g, '.')
@@ -58,6 +63,19 @@ export const validateSortQuery = async ({
 
     if (path !== 'id' && path !== '_id' && paths.every(({ invalid }) => !invalid)) {
       where[path] = { exists: true }
+
+      for (const [i, { collectionSlug, path: segment }] of paths.entries()) {
+        const traversedField = paths[i - 1]?.field
+        const isRelatedDocumentField =
+          traversedField?.type === 'join' ||
+          // a relationship's own column holds the related document's ID
+          ((traversedField?.type === 'relationship' || traversedField?.type === 'upload') &&
+            segment !== 'id')
+
+        if (collectionSlug && isRelatedDocumentField) {
+          relatedSorts.push({ collectionSlug, path })
+        }
+      }
     }
   }
 
@@ -65,10 +83,14 @@ export const validateSortQuery = async ({
     return
   }
 
+  // validateQueryPaths fills it with the permissions of each collection that a path goes through
+  const policies: EntityPolicies = { collections: {}, globals: {} }
+
   if (collectionConfig) {
     await validateQueryPaths({
       collectionConfig,
       overrideAccess,
+      policies,
       req,
       versionFields,
       where,
@@ -77,9 +99,18 @@ export const validateSortQuery = async ({
     await validateQueryPaths({
       globalConfig,
       overrideAccess,
+      policies,
       req,
       versionFields,
       where,
     })
+  }
+
+  const refusedSorts = relatedSorts.filter(
+    ({ collectionSlug }) => policies.collections![collectionSlug]?.read?.where,
+  )
+
+  if (refusedSorts.length) {
+    throw new QueryError(refusedSorts.map(({ path }) => ({ path })))
   }
 }
