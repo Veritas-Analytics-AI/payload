@@ -1685,6 +1685,87 @@ describe('Access Control', () => {
         }
       })
 
+      it('should not tell a document whose joined documents the user cannot read apart from one with none', async () => {
+        const postReference = await payload.create({ collection: postReferencesSlug, data: {} })
+        const archivedOnlyReference = await payload.create({
+          collection: postReferencesSlug,
+          data: {},
+        })
+        const emptyReference = await payload.create({ collection: postReferencesSlug, data: {} })
+
+        createdPostReferenceIDs.push(postReference.id, archivedOnlyReference.id, emptyReference.id)
+
+        const archivedPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, references: [postReference.id], title: 'archived' },
+        })
+        const publicPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, references: [postReference.id], title: 'public' },
+        })
+        const otherArchivedPost = await payload.create({
+          collection: slug,
+          data: {
+            reference: archivedOnlyReference.id,
+            references: [archivedOnlyReference.id],
+            title: 'archived',
+          },
+        })
+
+        createdPostIDs.push(archivedPost.id, publicPost.id, otherArchivedPost.id)
+
+        for (const where of [
+          { joinedPosts: { not_equals: archivedPost.id } },
+          { joinedPosts: { not_in: [archivedPost.id, otherArchivedPost.id] } },
+          { 'joinedPosts.title': { not_equals: 'archived' } },
+          { joinedPosts: { contains: { title: { not_equals: 'archived' } } } },
+          { joinedPostsMany: { not_equals: archivedPost.id } },
+          { joinedPostsMany: { contains: { title: { not_equals: 'archived' } } } },
+        ]) {
+          const response = await restClient.GET(`/${postReferencesSlug}`, {
+            auth: false,
+            query: { where: { and: [where, { id: { in: createdPostReferenceIDs } }] } },
+          })
+          const result = await response.json()
+
+          expect({ status: response.status, where }).toEqual({ status: 200, where })
+          expect(result.docs.map(({ id }: { id: number | string }) => id)).toEqual([
+            postReference.id,
+          ])
+        }
+
+        const titleResponse = await restClient.GET(`/${postReferencesSlug}`, {
+          auth: false,
+          query: {
+            where: {
+              and: [
+                { 'joinedPosts.title': { exists: false } },
+                { id: { in: createdPostReferenceIDs } },
+              ],
+            },
+          },
+        })
+
+        expect(titleResponse.status).toBe(200)
+        expect((await titleResponse.json()).docs).toEqual([])
+
+        const absenceResponse = await restClient.GET(`/${postReferencesSlug}`, {
+          auth: false,
+          query: { where: { joinedPosts: { exists: false } } },
+        })
+
+        expect(absenceResponse.status).toBe(400)
+
+        const { docs: withoutJoinedPosts } = await payload.find({
+          collection: postReferencesSlug,
+          where: {
+            and: [{ joinedPosts: { exists: false } }, { id: { in: createdPostReferenceIDs } }],
+          },
+        })
+
+        expect(withoutJoinedPosts.map(({ id }) => id)).toEqual([emptyReference.id])
+      })
+
       it('should apply related collection access constraints to join field queries inside a nested contains query', async () => {
         const postReference = await payload.create({ collection: postReferencesSlug, data: {} })
 
