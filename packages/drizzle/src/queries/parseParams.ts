@@ -577,16 +577,30 @@ export function parseParams({
  */
 function prefixJoinContainsWhere({ prefix, where }: { prefix: string; where: Where }): Where {
   const prefixedWhere: Where = {}
+  const nestedContainsWheres: Where[] = []
 
   for (const [key, value] of Object.entries(where)) {
     if (['and', 'or'].includes(key.toLowerCase()) && Array.isArray(value)) {
       prefixedWhere[key] = value.map((nestedWhere) =>
         prefixJoinContainsWhere({ prefix, where: nestedWhere }),
       )
+    } else if (!Array.isArray(value) && isNestedRelationshipQuery(value?.contains)) {
+      // A prefixed path to a `contains` doesn't resolve to a field, so its query is prefixed with
+      // that path in turn, which resolves through the same aliases.
+      const { contains, ...operators } = value
+      nestedContainsWheres.push(
+        prefixJoinContainsWhere({ prefix: `${prefix}.${key}`, where: contains }),
+      )
+
+      if (Object.keys(operators).length) {
+        prefixedWhere[`${prefix}.${key}`] = operators
+      }
     } else {
       prefixedWhere[`${prefix}.${key}`] = value
     }
   }
 
-  return prefixedWhere
+  return nestedContainsWheres.length
+    ? { and: [prefixedWhere, ...nestedContainsWheres] }
+    : prefixedWhere
 }

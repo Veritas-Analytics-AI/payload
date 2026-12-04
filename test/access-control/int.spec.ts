@@ -1685,6 +1685,49 @@ describe('Access Control', () => {
         }
       })
 
+      it('should apply related collection access constraints to join field queries inside a nested contains query', async () => {
+        const postReference = await payload.create({ collection: postReferencesSlug, data: {} })
+
+        createdPostReferenceIDs.push(postReference.id)
+
+        const archivedPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, title: 'archived' },
+        })
+        const publicPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, title: 'public' },
+        })
+        const referringPost = await payload.create({
+          collection: slug,
+          data: { references: [postReference.id], title: 'referring' },
+        })
+
+        createdPostIDs.push(archivedPost.id, publicPost.id, referringPost.id)
+
+        for (const [where, expectedIDs] of [
+          [{ references: { contains: { joinedPosts: { equals: archivedPost.id } } } }, []],
+          [
+            { references: { contains: { joinedPosts: { equals: publicPost.id } } } },
+            [referringPost.id],
+          ],
+          [{ references: { contains: { 'joinedPosts.title': { equals: 'archived' } } } }, []],
+          [
+            { references: { contains: { 'joinedPosts.title': { equals: 'public' } } } },
+            [referringPost.id],
+          ],
+        ] as const) {
+          const response = await restClient.GET(`/${slug}`, {
+            auth: false,
+            query: { where: { and: [where, { id: { in: createdPostIDs } }] } },
+          })
+          const result = await response.json()
+
+          expect({ status: response.status, where }).toEqual({ status: 200, where })
+          expect(result.docs.map(({ id }: { id: number | string }) => id)).toEqual(expectedIDs)
+        }
+      })
+
       it('should reject a sort through a relationship to a collection whose read access is a query', async () => {
         await createSinglePostReferences()
 
