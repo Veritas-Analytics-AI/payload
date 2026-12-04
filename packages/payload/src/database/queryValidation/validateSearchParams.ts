@@ -164,7 +164,12 @@ export async function validateSearchParam({
         const mutableConstraint = constraint as Record<string, Record<string, unknown>>
 
         mutableConstraint[incomingPath]![operator] = {
-          and: [val, nestedCollectionReadPermission.where],
+          and: [
+            val,
+            nestedCollectionReadPermission.where,
+            // as for a filter through a join below
+            ...(isJoinContainsQuery ? [{ id: { exists: true } }] : []),
+          ],
         }
       }
     }
@@ -209,13 +214,14 @@ export async function validateSearchParam({
       }
 
       // where: { relatedPosts: { equals: 1}} -> { 'relatedPosts.id': { equals: 1}}
-      if (field.type === 'join' && path === incomingPath) {
+      // A `contains` query's nested where is about the joined documents, not their ID.
+      if (field.type === 'join' && path === incomingPath && !isJoinContainsQuery) {
         constraint[`${path}.id` as keyof WhereField] = constraint[path as keyof WhereField]
         delete constraint[path as keyof WhereField]
 
         // The rewritten path goes through the join, so it is validated, and scoped to the joined
         // documents the user can read, as any other path through the join.
-        if (!isJoinContainsQuery && typeof field.collection === 'string') {
+        if (typeof field.collection === 'string') {
           await validateSearchParam({
             collectionConfig,
             constraint,
@@ -303,6 +309,19 @@ export async function validateSearchParam({
             if (isHasManyRelationship || isJoin) {
               const relatedFieldPath = paths.at(-1)?.path
 
+              // Only a joined document the user can read matches, so asking for documents with
+              // no joined documents could only answer an empty list.
+              if (
+                isJoin &&
+                relatedFieldPath === 'id' &&
+                operator === 'exists' &&
+                val !== true &&
+                val !== 'true'
+              ) {
+                errors.push({ path: incomingPath })
+                return
+              }
+
               if (relatedFieldPath) {
                 mutableWhere.and = [
                   ...existingAnd,
@@ -316,6 +335,10 @@ export async function validateSearchParam({
                             },
                           },
                           relatedCollectionReadPermission.where,
+                          // A negative filter would match a document with no joined documents
+                          // through the missing one, and not a document whose joined documents
+                          // the user can't read, which would tell the two apart.
+                          ...(isJoin ? [{ id: { exists: true } }] : []),
                         ],
                       },
                     },
