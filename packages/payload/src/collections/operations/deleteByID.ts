@@ -180,6 +180,19 @@ export const deleteByIDOperation = async <TSlug extends CollectionSlug, TSelect 
     })
 
     // /////////////////////////////////////
+    // Delete Preferences
+    // /////////////////////////////////////
+
+    // Before the document: deleting it on a SQL database also deletes the relationship rows that
+    // find its preferences.
+    await deleteUserPreferences({
+      collectionConfig,
+      ids: [id],
+      payload,
+      req,
+    })
+
+    // /////////////////////////////////////
     // Delete document
     // /////////////////////////////////////
 
@@ -197,17 +210,6 @@ export const deleteByIDOperation = async <TSlug extends CollectionSlug, TSelect 
     if (collectionConfig.auth) {
       result = { ...result, collection: collectionConfig.slug }
     }
-
-    // /////////////////////////////////////
-    // Delete Preferences
-    // /////////////////////////////////////
-
-    await deleteUserPreferences({
-      collectionConfig,
-      ids: [id],
-      payload,
-      req,
-    })
 
     // /////////////////////////////////////
     // afterRead - Fields
