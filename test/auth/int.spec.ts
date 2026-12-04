@@ -174,6 +174,34 @@ describe('Auth', () => {
     })
   })
 
+  describe('Deleting a user', () => {
+    it.each(['by ID', 'by a query'])('should delete their preferences %s', async (deletion) => {
+      const user = await payload.create({
+        collection: slug,
+        data: {
+          email: `preferences-deleted-${deletion.replaceAll(' ', '-')}@example.com`,
+          password,
+        },
+      })
+      const preference = await payload.create({
+        collection: preferencesSlug,
+        data: { key: 'display-settings', value: { theme: 'light' } },
+        user: { ...user, collection: slug },
+      })
+
+      await (deletion === 'by ID'
+        ? payload.delete({ id: user.id, collection: slug })
+        : payload.delete({ collection: slug, where: { id: { equals: user.id } } }))
+
+      const { totalDocs } = await payload.count({
+        collection: preferencesSlug,
+        where: { id: { equals: preference.id } },
+      })
+
+      expect(totalDocs).toBe(0)
+    })
+  })
+
   describe('GraphQL - admin user', () => {
     let token
     let user

@@ -1643,6 +1643,131 @@ describe('Access Control', () => {
         expect(visibleResult.docs[0].id).toBe(postReference.id)
       })
 
+      it('should apply related collection access constraints to queries on a join field itself', async () => {
+        const postReference = await payload.create({ collection: postReferencesSlug, data: {} })
+        const archivedOnlyReference = await payload.create({
+          collection: postReferencesSlug,
+          data: {},
+        })
+
+        createdPostReferenceIDs.push(postReference.id, archivedOnlyReference.id)
+
+        const archivedPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, title: 'archived' },
+        })
+        const publicPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, title: 'public' },
+        })
+        const otherArchivedPost = await payload.create({
+          collection: slug,
+          data: { reference: archivedOnlyReference.id, title: 'archived' },
+        })
+
+        createdPostIDs.push(archivedPost.id, publicPost.id, otherArchivedPost.id)
+
+        for (const [where, expectedIDs] of [
+          [{ joinedPosts: { equals: archivedPost.id } }, []],
+          [{ joinedPosts: { in: [archivedPost.id, otherArchivedPost.id] } }, []],
+          [{ joinedPosts: { equals: publicPost.id } }, [postReference.id]],
+          [{ joinedPosts: { in: [archivedPost.id, publicPost.id] } }, [postReference.id]],
+          [{ joinedPosts: { exists: true } }, [postReference.id]],
+        ] as const) {
+          const response = await restClient.GET(`/${postReferencesSlug}`, {
+            auth: false,
+            query: { where: { and: [where, { id: { in: createdPostReferenceIDs } }] } },
+          })
+          const result = await response.json()
+
+          expect(response.status).toBe(200)
+          expect(result.docs.map(({ id }: { id: number | string }) => id)).toEqual(expectedIDs)
+        }
+      })
+
+      it('should apply related collection access constraints to join field queries inside a nested contains query', async () => {
+        const postReference = await payload.create({ collection: postReferencesSlug, data: {} })
+
+        createdPostReferenceIDs.push(postReference.id)
+
+        const archivedPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, title: 'archived' },
+        })
+        const publicPost = await payload.create({
+          collection: slug,
+          data: { reference: postReference.id, title: 'public' },
+        })
+        const referringPost = await payload.create({
+          collection: slug,
+          data: { references: [postReference.id], title: 'referring' },
+        })
+
+        createdPostIDs.push(archivedPost.id, publicPost.id, referringPost.id)
+
+        for (const [where, expectedIDs] of [
+          [{ references: { contains: { joinedPosts: { equals: archivedPost.id } } } }, []],
+          [
+            { references: { contains: { joinedPosts: { equals: publicPost.id } } } },
+            [referringPost.id],
+          ],
+          [{ references: { contains: { 'joinedPosts.title': { equals: 'archived' } } } }, []],
+          [
+            { references: { contains: { 'joinedPosts.title': { equals: 'public' } } } },
+            [referringPost.id],
+          ],
+        ] as const) {
+          const response = await restClient.GET(`/${slug}`, {
+            auth: false,
+            query: { where: { and: [where, { id: { in: createdPostIDs } }] } },
+          })
+          const result = await response.json()
+
+          expect({ status: response.status, where }).toEqual({ status: 200, where })
+          expect(result.docs.map(({ id }: { id: number | string }) => id)).toEqual(expectedIDs)
+        }
+      })
+
+      it('should reject a sort through a relationship to a collection whose read access is a query', async () => {
+        await createSinglePostReferences()
+
+        const responses = await Promise.all([
+          restClient.GET(`/${postReferencesSlug}`, {
+            auth: false,
+            query: { sort: '-singlePost.title' },
+          }),
+          restClient.GET(`/${postReferencesSlug}`, {
+            auth: false,
+            query: { sort: 'singlePost__title' },
+          }),
+          restClient.GET(`/${postReferencesSlug}/versions`, {
+            auth: false,
+            query: { sort: 'version.singlePost.title' },
+          }),
+        ])
+        const { user } = await payload.login({
+          collection: 'users',
+          data: { email: devUser.email, password: devUser.password },
+        })
+
+        expect(responses.map(({ status }) => status)).toEqual([400, 400, 400])
+        await expect(
+          Promise.all([
+            payload.find({
+              collection: postReferencesSlug,
+              overrideAccess: false,
+              sort: 'singlePost',
+            }),
+            payload.find({
+              collection: postReferencesSlug,
+              overrideAccess: false,
+              sort: '-singlePost.title',
+              user,
+            }),
+          ]),
+        ).resolves.toHaveLength(2)
+      })
+
       it('should apply related collection access constraints to hasMany join field queries', async () => {
         const postReference = await payload.create({
           collection: postReferencesSlug,

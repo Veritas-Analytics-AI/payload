@@ -212,6 +212,29 @@ export async function validateSearchParam({
       if (field.type === 'join' && path === incomingPath) {
         constraint[`${path}.id` as keyof WhereField] = constraint[path as keyof WhereField]
         delete constraint[path as keyof WhereField]
+
+        // The rewritten path goes through the join, so it is validated, and scoped to the joined
+        // documents the user can read, as any other path through the join.
+        if (!isJoinContainsQuery && typeof field.collection === 'string') {
+          await validateSearchParam({
+            collectionConfig,
+            constraint,
+            errors,
+            fields,
+            globalConfig,
+            operator,
+            overrideAccess,
+            parentIsLocalized,
+            path: `${path}.id`,
+            policies,
+            polymorphicJoin,
+            req,
+            showHiddenFields,
+            val,
+            versionFields,
+          })
+          return
+        }
       }
 
       if ('virtual' in field && field.virtual) {
@@ -332,7 +355,9 @@ export async function validateSearchParam({
           fieldPath = fieldPath.replace(/^(?:parent|version|snapshot|latest)\./, '')
         }
 
+        // a joined document's ID, as a document's own, has no field access
         if (
+          fieldPath !== 'id' &&
           !hasReadAccessToQueryPath({
             fields: entity.flattenedFields,
             isParentLocalized: parentIsLocalized,
