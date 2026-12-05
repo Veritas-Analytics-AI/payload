@@ -206,6 +206,65 @@ describe('Auth', () => {
 
       expect(totalDocs).toBe(0)
     })
+
+    describe('whose preference is being written', () => {
+      const key = 'written-while-deleted'
+      const createdUserIDs: (number | string)[] = []
+
+      afterEach(async () => {
+        for (const id of createdUserIDs) {
+          await payload.delete({ collection: slug, where: { id: { equals: id } } })
+        }
+        createdUserIDs.length = 0
+
+        await payload.delete({ collection: preferencesSlug, where: { key: { equals: key } } })
+      })
+
+      // Only Postgres locks the user that a write of a preference reads
+      it.runIf(process.env.PAYLOAD_DATABASE?.startsWith('postgres'))(
+        'should wait for the write, then delete them',
+        async () => {
+          const user = await payload.create({
+            collection: slug,
+            data: { email: 'preferences-deleted-while-written@example.com', password },
+          })
+          createdUserIDs.push(user.id)
+
+          const preference = {
+            key,
+            user: { relationTo: slug, value: user.id },
+            value: { theme: 'light' },
+          }
+          await payload.db.create({ collection: preferencesSlug, data: preference })
+
+          // As a write of the preference does: it holds the user, then writes the preference
+          const req = await createLocalReq({}, payload)
+          await initTransaction(req)
+          await payload.db.findOne({
+            collection: slug,
+            lock: true,
+            req,
+            where: { id: { equals: user.id } },
+          })
+
+          const deletion = Promise.allSettled([payload.delete({ id: user.id, collection: slug })])
+          // Long enough for the delete to reach the rows that it waits for
+          await wait(500)
+          await payload.db.upsert({
+            collection: preferencesSlug,
+            data: preference,
+            req,
+            where: { and: [{ key: { equals: key } }, { 'user.value': { equals: user.id } }] },
+          })
+          await commitTransaction(req)
+
+          expect((await deletion)[0].status).toBe('fulfilled')
+          expect(
+            await payload.count({ collection: slug, where: { id: { equals: user.id } } }),
+          ).toMatchObject({ totalDocs: 0 })
+        },
+      )
+    })
   })
 
   describe('GraphQL - admin user', () => {
