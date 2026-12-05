@@ -3,9 +3,14 @@ import type { PreferenceUpdateRequest } from '../types.js'
 
 import { APIError } from '../../errors/APIError.js'
 import { UnauthorizedError } from '../../errors/UnauthorizedError.js'
+import { commitTransaction } from '../../utilities/commitTransaction.js'
+import { initTransaction } from '../../utilities/initTransaction.js'
+import { killTransaction } from '../../utilities/killTransaction.js'
 import {
-  isPreferenceValueTooLarge,
+  getPreferenceValueBytes,
+  MAX_PREFERENCE_BYTES_PER_USER,
   MAX_PREFERENCE_KEY_LENGTH,
+  MAX_PREFERENCE_VALUE_BYTES,
   MAX_PREFERENCES_PER_USER,
   preferencesCollectionSlug,
 } from '../config.js'
@@ -28,7 +33,9 @@ export async function update(args: PreferenceUpdateRequest) {
     throw new APIError('Invalid preference key.', 400)
   }
 
-  if (isPreferenceValueTooLarge(value)) {
+  const valueBytes = getPreferenceValueBytes(value)
+
+  if (valueBytes > MAX_PREFERENCE_VALUE_BYTES) {
     throw new APIError('Preference value too large.', 413)
   }
 
@@ -41,39 +48,67 @@ export async function update(args: PreferenceUpdateRequest) {
     and: [{ key: { equals: key } }, ...owner],
   }
 
-  // Concurrent requests for new keys can each pass this count, so a user can go over the limit by
-  // as many requests as they send at once
-  const { totalDocs: existing } = await payload.db.count({
-    collection: preferencesCollectionSlug,
-    req,
-    where,
-  })
+  const shouldCommit = await initTransaction(req)
 
-  if (!existing) {
-    const { totalDocs } = await payload.db.count({
-      collection: preferencesCollectionSlug,
+  try {
+    // The user's writes take turns, so that those sent together count what each other stores
+    await payload.db.findOne({
+      collection: user.collection,
+      lock: true,
       req,
-      where: { and: owner },
+      select: {},
+      where: { id: { equals: user.id } },
     })
 
-    if (totalDocs >= MAX_PREFERENCES_PER_USER) {
+    const { docs: preferences } = await payload.db.find<{ key?: string; value?: unknown }>({
+      collection: preferencesCollectionSlug,
+      limit: 0,
+      pagination: false,
+      req,
+      select: { key: true, value: true },
+      where: { and: owner },
+    })
+    const otherPreferences = preferences.filter((preference) => preference.key !== key)
+
+    if (
+      otherPreferences.length === preferences.length &&
+      preferences.length >= MAX_PREFERENCES_PER_USER
+    ) {
       throw new APIError('Too many preferences.', 429)
     }
-  }
 
-  const preference = {
-    key,
-    user: {
-      relationTo: user.collection,
-      value: user.id,
-    },
-    value,
-  }
+    const otherBytes = otherPreferences.reduce(
+      (bytes, preference) => bytes + getPreferenceValueBytes(preference.value),
+      0,
+    )
 
-  return await payload.db.upsert({
-    collection: preferencesCollectionSlug,
-    data: preference,
-    req,
-    where,
-  })
+    if (otherBytes + valueBytes > MAX_PREFERENCE_BYTES_PER_USER) {
+      throw new APIError('Preferences too large.', 413)
+    }
+
+    const preference = {
+      key,
+      user: {
+        relationTo: user.collection,
+        value: user.id,
+      },
+      value,
+    }
+
+    const doc = await payload.db.upsert({
+      collection: preferencesCollectionSlug,
+      data: preference,
+      req,
+      where,
+    })
+
+    if (shouldCommit) {
+      await commitTransaction(req)
+    }
+
+    return doc
+  } catch (error: unknown) {
+    await killTransaction(req)
+    throw error
+  }
 }
