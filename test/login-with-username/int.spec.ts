@@ -2,7 +2,7 @@ import type { Payload } from 'payload'
 
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { devUser } from '../credentials.js'
 import { initPayloadInt } from '../__helpers/shared/initPayloadInt.js'
@@ -19,6 +19,51 @@ describe('Login With Username Feature', () => {
 
   afterAll(async () => {
     await payload.destroy()
+  })
+
+  describe('a login with a username that is refused', () => {
+    const collection = 'users'
+    const createdUserIDs: (number | string)[] = []
+
+    afterEach(async () => {
+      for (const id of createdUserIDs) {
+        await payload.delete({ id, collection })
+      }
+      createdUserIDs.length = 0
+    })
+
+    it('should refuse a user who does not exist, a wrong password and a locked user alike, in the words for a username', async () => {
+      const existing = await payload.create({
+        collection,
+        data: { password: devUser.password, username: 'refused-existing' },
+      })
+      const locked = await payload.create({
+        collection,
+        data: { password: devUser.password, username: 'refused-locked' },
+      })
+      createdUserIDs.push(existing.id, locked.id)
+
+      await payload.db.updateOne({
+        id: locked.id,
+        collection,
+        data: { lockUntil: new Date(Date.now() + 600_000).toISOString() },
+      })
+
+      const refuse = (username: string, password: string) =>
+        payload
+          .login({ collection, data: { password, username } })
+          .catch(({ name, message, status }) => ({ name, message, status }))
+      const refusal = {
+        name: 'AuthenticationError',
+        message: 'The username or password provided is incorrect.',
+        status: 401,
+      }
+
+      expect(await refuse('refused-nobody', devUser.password)).toStrictEqual(refusal)
+      expect(await refuse('refused-existing', 'a-wrong-password')).toStrictEqual(refusal)
+      expect(await refuse('refused-locked', 'a-wrong-password')).toStrictEqual(refusal)
+      expect(await refuse('refused-locked', devUser.password)).toStrictEqual(refusal)
+    })
   })
 
   it('should not allow creation with neither email nor username', async () => {

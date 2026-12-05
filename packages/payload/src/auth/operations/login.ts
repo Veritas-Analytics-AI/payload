@@ -200,12 +200,15 @@ export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>
     passwordHashIterations: payload.config.auth.passwordHashIterations,
   })
 
+  // Every refusal below has the same words: a username's for a login with a username
+  const isLoggingInWithUsername = Boolean(canLoginWithUsername && sanitizedUsername)
+
   if (!user) {
-    throw new AuthenticationError(req.t)
+    throw new AuthenticationError(req.t, isLoggingInWithUsername)
   }
 
   if (!confirmation) {
-    checkLoginPermission({ req, user })
+    checkLoginPermission({ loggingInWithUsername: isLoggingInWithUsername, req, user })
   }
 
   user = sanitizeInternalFields(user)
@@ -219,7 +222,7 @@ export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>
       })
     }
 
-    throw new AuthenticationError(req.t)
+    throw new AuthenticationError(req.t, isLoggingInWithUsername)
   }
 
   if (

@@ -1,6 +1,7 @@
 import type { DrizzleAdapter } from '@payloadcms/drizzle'
 import type {
   BasePayload,
+  CollectionPreferences,
   EmailFieldValidation,
   FieldAffectingData,
   Payload,
@@ -8,6 +9,7 @@ import type {
   User,
 } from 'payload'
 
+import { buildTableStateHandler } from '@payloadcms/ui/utilities/buildTableState'
 import crypto from 'crypto'
 import { jwtDecode } from 'jwt-decode'
 import path from 'path'
@@ -16,6 +18,7 @@ import {
   commitTransaction,
   createLocalReq,
   Forbidden,
+  getAccessResults,
   getFieldsToSign,
   initTransaction,
   loginUser,
@@ -38,6 +41,8 @@ import {
   MAX_PREFERENCE_VALUE_BYTES,
   // eslint-disable-next-line payload/no-relative-monorepo-imports
 } from '../../packages/payload/src/preferences/config.js'
+// eslint-disable-next-line payload/no-relative-monorepo-imports
+import { upsertPreferences } from '../../packages/ui/src/utilities/upsertPreferences.js'
 import { initPayloadInt } from '../__helpers/shared/initPayloadInt.js'
 import { devUser } from '../credentials.js'
 import {
@@ -1451,6 +1456,32 @@ describe('Auth', () => {
               })
             ).docs.reduce((bytes, { value }) => bytes + Buffer.byteLength(JSON.stringify(value)), 0)
 
+          const createHolderReq = () =>
+            createLocalReq({ user: { ...holder, collection: slug } }, payload)
+
+          // Writes a list's preferences as the admin's server does
+          const writeListPreferences = async (value: CollectionPreferences) =>
+            upsertPreferences<CollectionPreferences>({
+              key: `collection-${slug}`,
+              req: await createHolderReq(),
+              value,
+            })
+
+          const findListPreferences = async (collectionSlug: string) =>
+            (
+              await payload.find({
+                collection: 'payload-preferences',
+                depth: 0,
+                pagination: false,
+                where: {
+                  and: [
+                    { key: { equals: `collection-${collectionSlug}` } },
+                    { 'user.value': { equals: holder.id } },
+                  ],
+                },
+              })
+            ).docs.map(({ value }) => value)
+
           beforeAll(async () => {
             holder = await payload.create({
               collection: slug,
@@ -1510,6 +1541,65 @@ describe('Auth', () => {
               )
             },
           )
+
+          it("should store a list's preferences that the admin's server writes, merged into those held", async () => {
+            const limited = await writeListPreferences({ limit: 10 })
+            const sorted = await writeListPreferences({ sort: 'email' })
+
+            expect(limited).toEqual({ limit: 10 })
+            expect(sorted).toEqual({ limit: 10, sort: 'email' })
+            expect(await findListPreferences(slug)).toEqual([{ limit: 10, sort: 'email' }])
+          })
+
+          it("should replace the preferences that the admin's server reads, where earlier writes left a list's twice", async () => {
+            for (const [age, limit] of [
+              [2000, 10],
+              [1000, 20],
+            ]) {
+              await payload.db.create({
+                collection: 'payload-preferences',
+                data: {
+                  createdAt: new Date(Date.now() - age!).toISOString(),
+                  key: `collection-${slug}`,
+                  user: { relationTo: slug, value: holder.id },
+                  value: { limit },
+                },
+              })
+            }
+
+            await writeListPreferences({ sort: 'email' })
+
+            expect(await writeListPreferences({})).toEqual({ limit: 20, sort: 'email' })
+          })
+
+          it("should not store a list's preferences that take the values over the most a user holds together, and still return them", async () => {
+            await setPreference('last', MAX_PREFERENCE_VALUE_BYTES)
+
+            const preferences = await writeListPreferences({ limit: 10 })
+
+            expect(preferences).toEqual({ limit: 10 })
+            expect(await findListPreferences(slug)).toEqual([])
+            expect(await findBytesHeld()).toBe(MAX_PREFERENCE_BYTES_PER_USER)
+          })
+
+          it('should refuse the table of a collection that does not exist, and store no preferences for it', async () => {
+            const req = await createHolderReq()
+
+            const table = await buildTableStateHandler({
+              collectionSlug: 'no-such-collection',
+              cookies: new Map(),
+              importMap: {},
+              locale: undefined,
+              orderableFieldName: undefined,
+              permissions: await getAccessResults({ req }),
+              query: { limit: 10 },
+              req,
+              user: req.user,
+            })
+
+            expect(table).toEqual({ errors: [{ message: 'Not Found' }] })
+            expect(await findListPreferences('no-such-collection')).toEqual([])
+          })
         })
 
         it('should delete', async () => {

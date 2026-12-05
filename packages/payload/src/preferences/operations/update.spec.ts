@@ -14,7 +14,7 @@ import { update } from './update.js'
 const valueOfBytes = (bytes: number) => 'x'.repeat(bytes - 2)
 
 // The preferences that the user holds before the write
-const withPreferences = (preferences: { key: string; value: unknown }[]) => {
+const withPreferences = (preferences: { id?: number; key: string; value: unknown }[]) => {
   const find = vi.fn(() => ({ docs: preferences }))
   const findOne = vi.fn()
   const upsert = vi.fn(({ data }) => data)
@@ -23,7 +23,12 @@ const withPreferences = (preferences: { key: string; value: unknown }[]) => {
     t: (key: string) => key,
   } as unknown as PayloadRequest
 
-  return { req, upsert, user: { id: 1, collection: 'users' } as unknown as PayloadRequest['user'] }
+  return {
+    find,
+    req,
+    upsert,
+    user: { id: 1, collection: 'users' } as unknown as PayloadRequest['user'],
+  }
 }
 
 // Values that leave `bytesLeft` of the most a user holds: one small, the others of the largest size
@@ -99,5 +104,17 @@ describe('update preference', () => {
       value: valueOfBytes(MAX_PREFERENCE_VALUE_BYTES),
     })
     expect(replaced.upsert).toHaveBeenCalledOnce()
+  })
+
+  it('should replace the row created last where earlier writes left a key several times', async () => {
+    const { find, req, upsert, user } = withPreferences([
+      { id: 2, key: 'nav', value: 'created last' },
+      { id: 1, key: 'nav', value: 'created first' },
+    ])
+
+    await update({ key: 'nav', req, user, value: 'new' })
+
+    expect(find).toHaveBeenCalledWith(expect.objectContaining({ sort: '-createdAt' }))
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ where: { id: { equals: 2 } } }))
   })
 })

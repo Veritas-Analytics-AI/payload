@@ -60,20 +60,24 @@ export async function update(args: PreferenceUpdateRequest) {
       where: { id: { equals: user.id } },
     })
 
-    const { docs: preferences } = await payload.db.find<{ key?: string; value?: unknown }>({
+    const { docs: preferences } = await payload.db.find<{
+      id: number | string
+      key?: string
+      value?: unknown
+    }>({
       collection: preferencesCollectionSlug,
       limit: 0,
       pagination: false,
       req,
       select: { key: true, value: true },
+      sort: '-createdAt',
       where: { and: owner },
     })
-    const otherPreferences = preferences.filter((preference) => preference.key !== key)
+    // Where earlier writes left a key several times, the one created last: the admin reads that one
+    const replaced = preferences.find((preference) => preference.key === key)
+    const otherPreferences = preferences.filter((preference) => preference !== replaced)
 
-    if (
-      otherPreferences.length === preferences.length &&
-      preferences.length >= MAX_PREFERENCES_PER_USER
-    ) {
+    if (!replaced && preferences.length >= MAX_PREFERENCES_PER_USER) {
       throw new APIError('Too many preferences.', 429)
     }
 
@@ -99,7 +103,7 @@ export async function update(args: PreferenceUpdateRequest) {
       collection: preferencesCollectionSlug,
       data: preference,
       req,
-      where,
+      where: replaced ? { id: { equals: replaced.id } } : where,
     })
 
     if (shouldCommit) {
