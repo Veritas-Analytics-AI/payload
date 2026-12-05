@@ -1,6 +1,7 @@
 import type { DefaultDocumentIDType, Payload, PayloadRequest } from 'payload'
 
 import { dequal } from 'dequal/lite'
+import { APIError, isolateObjectProperty, updatePreference } from 'payload'
 import { cache } from 'react'
 
 import { removeUndefined } from './removeUndefined.js'
@@ -61,6 +62,8 @@ export const getPreferences = cache(
  * Will update the given preferences by key, creating a new record if it doesn't already exist, or merging existing preferences with the new value.
  * This is not possible to do with the existing `db.upsert` operation because it stores on the `value` key and does not perform a deep merge beyond the first level.
  * I.e. if you have a preferences record with a `value` key, `db.upsert` will overwrite the existing value. In the future if this supported we should use that instead.
+ * A value that would take what the user holds over a limit is returned and not stored: the view that
+ * asked for it renders with it, and it isn't remembered.
  * @param req - The PayloadRequest object
  * @param key - The key of the preferences to update
  * @param value - The new value to merge with the existing preferences
@@ -80,24 +83,32 @@ export const upsertPreferences = async <T extends Record<string, unknown> | stri
     ? await getPreferences<T>(key, req.payload, req.user.id, req.user.collection)
     : ({} as PreferenceDoc<T>)
 
+  const storeWithinLimits = async (value: T): Promise<T> => {
+    try {
+      const preference = await updatePreference({
+        key,
+        // The write's own transaction, apart from what else reads through this request
+        req: isolateObjectProperty(req, 'transactionID'),
+        user: req.user,
+        value,
+      })
+
+      return preference.value
+    } catch (error) {
+      // What the write answers for a value that is too large, or that takes the user over the
+      // most keys or the most bytes they hold
+      if (error instanceof APIError && (error.status === 413 || error.status === 429)) {
+        return value
+      }
+
+      throw error
+    }
+  }
+
   let newPrefs = existingPrefs?.value
 
   if (!existingPrefs?.id) {
-    const createdPrefs = await req.payload.create({
-      collection: 'payload-preferences',
-      data: {
-        key,
-        user: {
-          collection: req.user.collection,
-          value: req.user.id,
-        },
-        value: incomingValue,
-      },
-      depth: 0,
-      disableTransaction: true,
-      user: req.user,
-    })
-    return createdPrefs.value
+    return storeWithinLimits(incomingValue)
   } else {
     let mergedPrefs: T
 
@@ -112,23 +123,7 @@ export const upsertPreferences = async <T extends Record<string, unknown> | stri
     }
 
     if (!dequal(mergedPrefs, existingPrefs.value)) {
-      newPrefs = await req.payload
-        .update({
-          id: existingPrefs.id,
-          collection: 'payload-preferences',
-          data: {
-            key,
-            user: {
-              collection: req.user.collection,
-              value: req.user.id,
-            },
-            value: mergedPrefs,
-          },
-          depth: 0,
-          disableTransaction: true,
-          user: req.user,
-        })
-        ?.then((res) => res.value)
+      newPrefs = await storeWithinLimits(mergedPrefs)
     }
   }
 
