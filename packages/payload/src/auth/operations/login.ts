@@ -200,8 +200,7 @@ export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>
     passwordHashIterations: payload.config.auth.passwordHashIterations,
   })
 
-  // Every refusal below has the same words: a username's for a login with a username
-  const isLoggingInWithUsername = Boolean(canLoginWithUsername && sanitizedUsername)
+  const isLoggingInWithUsername = isLoginWithUsername({ collectionConfig, data })
 
   if (!user) {
     throw new AuthenticationError(req.t, isLoggingInWithUsername)
@@ -268,6 +267,11 @@ export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>
 type LoginUserArgs = {
   collection: Collection
   /**
+   * For a login with a username: a locked user is then refused in a username's words, as
+   * `authenticateWithPassword` refuses that login.
+   */
+  loggingInWithUsername?: boolean
+  /**
    * For a sign-in that doesn't prove the password, such as a passkey's. The lock that wrong
    * passwords set doesn't refuse it, and it leaves the login attempts as they are, so the lock still
    * refuses the password for its whole time.
@@ -293,6 +297,7 @@ export type LoginUserResult = {
  */
 export const loginUser = async ({
   collection: { config: collectionConfig },
+  loggingInWithUsername,
   passwordless = false,
   req,
   req: {
@@ -335,6 +340,7 @@ export const loginUser = async ({
       user.loginAttempts = loginAttempts
 
       checkLoginPermission({
+        loggingInWithUsername,
         req,
         user,
       })
@@ -482,11 +488,18 @@ export const loginOperation = async <TSlug extends AuthCollectionSlug>(
       where: { id: { equals: authenticatedUser.id } },
     })
 
+    const isLoggingInWithUsername = isLoginWithUsername({ collectionConfig, data })
+
     if (stored?.hash !== authenticatedUser.hash || stored?.salt !== authenticatedUser.salt) {
-      throw new AuthenticationError(req.t)
+      throw new AuthenticationError(req.t, isLoggingInWithUsername)
     }
 
-    login = await loginUser({ collection, req, user: authenticatedUser })
+    login = await loginUser({
+      collection,
+      loggingInWithUsername: isLoggingInWithUsername,
+      req,
+      user: authenticatedUser,
+    })
 
     // /////////////////////////////////////
     // afterRead - Fields
@@ -542,4 +555,23 @@ export const loginOperation = async <TSlug extends AuthCollectionSlug>(
     await killTransaction(args.req)
     throw error
   }
+}
+
+/**
+ * Whether a login names its user by username. Every refusal of that login then has a username's
+ * words, so that none of them can be told from another.
+ */
+function isLoginWithUsername<TSlug extends AuthCollectionSlug>({
+  collectionConfig,
+  data,
+}: {
+  collectionConfig: Collection['config']
+  data: AuthOperationsFromCollectionSlug<TSlug>['login']
+}): boolean {
+  return (
+    getLoginOptions(collectionConfig.auth.loginWithUsername).canLoginWithUsername &&
+    'username' in data &&
+    typeof data.username === 'string' &&
+    data.username.trim() !== ''
+  )
 }
