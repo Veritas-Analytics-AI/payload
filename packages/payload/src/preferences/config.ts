@@ -50,8 +50,8 @@ export const preferencesCollectionSlug = 'payload-preferences'
 export const getPreferencesCollection = (config: Config): CollectionConfig => ({
   slug: preferencesCollectionSlug,
   access: {
-    // A preference is written by the /:key endpoint, which bounds what a user holds, or on the
-    // server
+    // A preference is written by the update operation only, which bounds what a user holds: the
+    // /:key endpoint and the admin's server call it
     create: () => false,
     delete: preferenceAccess,
     read: preferenceAccess,
