@@ -1,8 +1,10 @@
 import type { Payload } from 'payload'
 
 import path from 'path'
+import { commitTransaction, createLocalReq, initTransaction } from 'payload'
+import { wait } from 'payload/shared'
 import { fileURLToPath } from 'url'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { devUser } from '../credentials.js'
 import { initPayloadInt } from '../__helpers/shared/initPayloadInt.js'
@@ -19,6 +21,99 @@ describe('Login With Username Feature', () => {
 
   afterAll(async () => {
     await payload.destroy()
+  })
+
+  describe('a login with a username that is refused', () => {
+    const collection = 'users'
+    const createdUserIDs: (number | string)[] = []
+    const refusal = {
+      name: 'AuthenticationError',
+      message: 'The username or password provided is incorrect.',
+      status: 401,
+    }
+
+    const refuse = (username: string, password: string) =>
+      payload
+        .login({ collection, data: { password, username } })
+        .catch(({ name, message, status }) => ({ name, message, status }))
+
+    afterEach(async () => {
+      for (const id of createdUserIDs) {
+        await payload.delete({ id, collection })
+      }
+      createdUserIDs.length = 0
+    })
+
+    it('should refuse a user who does not exist, a wrong password and a locked user alike, in the words for a username', async () => {
+      const existing = await payload.create({
+        collection,
+        data: { password: devUser.password, username: 'refused-existing' },
+      })
+      const locked = await payload.create({
+        collection,
+        data: { password: devUser.password, username: 'refused-locked' },
+      })
+      createdUserIDs.push(existing.id, locked.id)
+
+      await payload.db.updateOne({
+        id: locked.id,
+        collection,
+        data: { lockUntil: new Date(Date.now() + 600_000).toISOString() },
+      })
+
+      expect(await refuse('refused-nobody', devUser.password)).toStrictEqual(refusal)
+      expect(await refuse('refused-existing', 'a-wrong-password')).toStrictEqual(refusal)
+      expect(await refuse('refused-locked', 'a-wrong-password')).toStrictEqual(refusal)
+      expect(await refuse('refused-locked', devUser.password)).toStrictEqual(refusal)
+    })
+
+    it('should refuse a user locked after their password was checked, in the same words', async () => {
+      const user = await payload.create({
+        collection,
+        data: { password: devUser.password, username: 'refused-locked-later' },
+      })
+      createdUserIDs.push(user.id)
+      // a lock that has written but not committed
+      const lock = await createLocalReq({}, payload)
+      await initTransaction(lock)
+      await payload.db.updateOne({
+        id: user.id,
+        collection,
+        data: { lockUntil: new Date(Date.now() + 600_000).toISOString() },
+        req: lock,
+      })
+
+      const refused = refuse('refused-locked-later', devUser.password)
+      // time to check the password before the lock commits
+      await wait(100)
+      await commitTransaction(lock)
+
+      expect(await refused).toStrictEqual(refusal)
+    })
+
+    it('should refuse a user whose password changed after it was checked, in the same words', async () => {
+      const user = await payload.create({
+        collection,
+        data: { password: devUser.password, username: 'refused-changed-later' },
+      })
+      createdUserIDs.push(user.id)
+      // a password change that has written but not committed
+      const change = await createLocalReq({}, payload)
+      await initTransaction(change)
+      await payload.update({
+        id: user.id,
+        collection,
+        data: { password: 'changed123' },
+        req: change,
+      })
+
+      const refused = refuse('refused-changed-later', devUser.password)
+      // time to check the old password before the change commits
+      await wait(100)
+      await commitTransaction(change)
+
+      expect(await refused).toStrictEqual(refusal)
+    })
   })
 
   it('should not allow creation with neither email nor username', async () => {
