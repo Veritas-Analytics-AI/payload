@@ -29,7 +29,7 @@ const passwordHashPrefixes: Record<PasswordHashIterations, string> = {
   600000: 'pbkdf2-sha256-v1:',
 }
 export const supportedPasswordHashIterations = Object.keys(passwordHashPrefixes).map(Number)
-const passwordHashKeyLength = 32
+export const passwordHashKeyLength = 32
 const legacyPasswordHashIterations = 25000
 const legacyPasswordHashKeyLength = 512
 

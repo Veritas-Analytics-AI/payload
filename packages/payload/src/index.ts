@@ -1764,6 +1764,7 @@ export * from './kv/adapters/DatabaseKVAdapter.js'
 export * from './kv/adapters/InMemoryKVAdapter.js'
 export * from './kv/index.js'
 export { canLockDocument } from './locked-documents/canLockDocument.js'
+export { update as updatePreference } from './preferences/operations/update.js'
 export type {
   CollapsedPreferences,
   CollectionPreferences,

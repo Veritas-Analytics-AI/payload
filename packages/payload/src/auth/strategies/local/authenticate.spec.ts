@@ -164,6 +164,26 @@ describe('authenticateLocalStrategy', () => {
     expect(result).toBeNull()
   })
 
+  it.each([
+    ['there is no user', null],
+    ['the user stores no password', { id: 1 }],
+    ['the salt is missing', { id: 1, hash: 'pbkdf2-sha256-v1:00' }],
+    ['the hash is missing', { id: 1, salt: '00' }],
+  ])('should hash the password once, as for a password set today, when %s', async (_, doc) => {
+    const pbkdf2 = vi.spyOn(crypto, 'pbkdf2')
+
+    const result = await authenticateLocalStrategy({
+      doc,
+      password: 'test-password',
+      passwordHashIterations: 100000,
+    })
+
+    expect(result).toBeNull()
+    expect(
+      pbkdf2.mock.calls.map(([, , iterations, keyLength]) => ({ iterations, keyLength })),
+    ).toStrictEqual([{ iterations: 100000, keyLength: 32 }])
+  })
+
   it('should return null when hash has different length (tampered)', async () => {
     const password = 'test-password'
     const { salt } = generateExistingHashAndSalt(password)

@@ -9,8 +9,12 @@ import {
   getPasswordHashParameters,
   isCurrentPasswordHash,
   isUnsupportedIterationsError,
+  passwordHashKeyLength,
   pbkdf2Promisified,
 } from './generatePasswordSaltHash.js'
+
+// What a password is hashed with when there is no stored hash to check it against
+const absentPasswordSalt = '0'.repeat(64)
 
 type Doc = Record<string, unknown> & TypeWithID
 
@@ -20,20 +24,27 @@ type AuthenticationResult = {
 }
 
 type Args = {
-  doc: Doc
+  /** The user whose stored hash the password is checked against, or `null` when there is none */
+  doc: Doc | null
   password: string
   passwordHashIterations: SanitizedConfig['auth']['passwordHashIterations']
 }
 
+/**
+ * Checks the password against the hash that `doc` stores. Without a `doc`, or with one that stores
+ * no password, it still hashes the password once, as for a password set today, so that a caller
+ * can't tell from the time it takes whether there was a password to check.
+ */
 export const authenticateLocalStrategy = async ({
   doc,
   password,
   passwordHashIterations,
 }: Args): Promise<AuthenticationResult | null> => {
   try {
-    const { hash, salt } = doc
+    const hash = doc?.hash
+    const salt = doc?.salt
 
-    if (typeof salt === 'string' && typeof hash === 'string') {
+    if (doc && typeof salt === 'string' && typeof hash === 'string') {
       const { hash: storedHash, iterations, keyLength } = getPasswordHashParameters(hash)
       const hashBuffer = await pbkdf2Promisified({ iterations, keyLength, password, salt })
       const storedHashBuffer = Buffer.from(storedHash, 'hex')
@@ -47,6 +58,13 @@ export const authenticateLocalStrategy = async ({
           shouldUpdatePasswordHash: !isCurrentPasswordHash({ hash, passwordHashIterations }),
         }
       }
+    } else {
+      await pbkdf2Promisified({
+        iterations: passwordHashIterations,
+        keyLength: passwordHashKeyLength,
+        password,
+        salt: absentPasswordSalt,
+      })
     }
 
     return null

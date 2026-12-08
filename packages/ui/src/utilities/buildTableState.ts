@@ -11,7 +11,7 @@ import type {
   Where,
 } from 'payload'
 
-import { APIError, formatErrors } from 'payload'
+import { APIError, formatErrors, NotFound } from 'payload'
 import { applyLocaleFiltering, isNumber } from 'payload/shared'
 
 import { getClientConfig } from './getClientConfig.js'
@@ -92,6 +92,13 @@ const buildTableState: ServerFunction<
     },
     tableAppearance,
   } = args
+
+  // Before the table's preferences are written under the names of these collections
+  for (const slug of [...(parent ? [parent.collectionSlug] : []), ...[collectionSlug].flat()]) {
+    if (!config.collections.some((collection) => collection.slug === slug)) {
+      throw new NotFound(req.t)
+    }
+  }
 
   const clientConfig = getClientConfig({
     config,

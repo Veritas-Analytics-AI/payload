@@ -15,6 +15,18 @@ type Args = {
 }
 export const deleteUserPreferences = async ({ collectionConfig, ids, payload, req }: Args) => {
   if (collectionConfig.auth) {
+    // A write of a preference holds its user's row until it is done. The row is taken first here
+    // too: taken after the preferences, the two would wait for each other.
+    for (const id of ids) {
+      await payload.db.findOne({
+        collection: collectionConfig.slug,
+        lock: true,
+        req,
+        select: {},
+        where: { id: { equals: id } },
+      })
+    }
+
     await payload.db.deleteMany({
       collection: preferencesCollectionSlug,
       req,

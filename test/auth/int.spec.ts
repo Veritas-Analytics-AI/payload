@@ -1,6 +1,7 @@
 import type { DrizzleAdapter } from '@payloadcms/drizzle'
 import type {
   BasePayload,
+  CollectionPreferences,
   EmailFieldValidation,
   FieldAffectingData,
   Payload,
@@ -8,6 +9,7 @@ import type {
   User,
 } from 'payload'
 
+import { buildTableStateHandler } from '@payloadcms/ui/utilities/buildTableState'
 import crypto from 'crypto'
 import { jwtDecode } from 'jwt-decode'
 import path from 'path'
@@ -16,6 +18,7 @@ import {
   commitTransaction,
   createLocalReq,
   Forbidden,
+  getAccessResults,
   getFieldsToSign,
   initTransaction,
   loginUser,
@@ -33,6 +36,13 @@ import type { NextRESTClient } from '../__helpers/shared/NextRESTClient.js'
 import { transformForWrite } from '../../packages/drizzle/src/transform/write/index.js'
 // eslint-disable-next-line payload/no-relative-monorepo-imports
 import { traverseFields as traverseDrizzleFields } from '../../packages/drizzle/src/transform/write/traverseFields.js'
+import {
+  MAX_PREFERENCE_BYTES_PER_USER,
+  MAX_PREFERENCE_VALUE_BYTES,
+  // eslint-disable-next-line payload/no-relative-monorepo-imports
+} from '../../packages/payload/src/preferences/config.js'
+// eslint-disable-next-line payload/no-relative-monorepo-imports
+import { upsertPreferences } from '../../packages/ui/src/utilities/upsertPreferences.js'
 import { initPayloadInt } from '../__helpers/shared/initPayloadInt.js'
 import { devUser } from '../credentials.js'
 import {
@@ -121,56 +131,57 @@ describe('Auth', () => {
       }
     })
 
-    it('should update an owned preference by ID', async () => {
-      const response = await restClient.PATCH(`/${preferencesSlug}/${ownerPreferenceID}`, {
+    const findPreferenceValues = async () =>
+      (
+        await payload.find({
+          collection: preferencesSlug,
+          depth: 0,
+          where: { id: { in: [ownerPreferenceID, otherPreferenceID] } },
+        })
+      ).docs.map(({ value }) => value)
+
+    it.each([
+      ['an owned preference', () => ownerPreferenceID],
+      ["another user's preference", () => otherPreferenceID],
+    ])('should refuse an update of %s by ID, over REST and GraphQL', async (_, getID) => {
+      const rest = await restClient.PATCH(`/${preferencesSlug}/${getID()}`, {
         body: JSON.stringify({ value: { theme: 'dark' } }),
         headers: { Authorization: `JWT ${ownerToken}` },
       })
-      const result = await response.json()
-
-      expect(response.status).toBe(200)
-      expect(result.doc.id).toBe(ownerPreferenceID)
-      expect(result.doc.value).toEqual({ theme: 'dark' })
-    })
-
-    it('should not update or return another user preference by ID', async () => {
-      const response = await restClient.PATCH(`/${preferencesSlug}/${otherPreferenceID}`, {
-        body: JSON.stringify({ value: { theme: 'dark' } }),
+      const graphQL = await restClient.GRAPHQL_POST({
+        body: JSON.stringify({
+          query: `mutation {
+            updatePayloadPreference(id: ${JSON.stringify(getID())}, data: { key: "updated" }) {
+              id
+            }
+          }`,
+        }),
         headers: { Authorization: `JWT ${ownerToken}` },
       })
-      const result = await response.json()
-      const unchanged = await payload.findByID({
-        collection: preferencesSlug,
-        depth: 0,
-        id: otherPreferenceID,
-      })
 
-      expect(response.status).toBe(403)
-      expect(result.doc).toBeUndefined()
-      expect(unchanged.value).toEqual({ theme: 'light' })
-      expect(unchanged.user).toEqual({ relationTo: slug, value: otherUser.id })
+      expect(rest.status).toBe(403)
+      expect((await rest.json()).doc).toBeUndefined()
+      expect((await graphQL.json()).errors[0].extensions.statusCode).toBe(403)
+      expect(await findPreferenceValues()).toEqual([{ theme: 'light' }, { theme: 'light' }])
+      expect(
+        (
+          await payload.count({
+            collection: preferencesSlug,
+            where: { key: { equals: 'updated' } },
+          })
+        ).totalDocs,
+      ).toBe(0)
     })
 
-    it('should only update and return owned preferences in a bulk update', async () => {
+    it('should refuse a bulk update', async () => {
       const response = await restClient.PATCH(`/${preferencesSlug}`, {
         body: JSON.stringify({ value: { theme: 'dark' } }),
         headers: { Authorization: `JWT ${ownerToken}` },
         query: { where: { key: { equals: key } } },
       })
-      const result = await response.json()
-      const unchanged = await payload.findByID({
-        collection: preferencesSlug,
-        depth: 0,
-        id: otherPreferenceID,
-      })
 
-      expect(response.status).toBe(200)
-      expect(result.errors).toEqual([])
-      expect(result.docs).toHaveLength(1)
-      expect(result.docs[0].id).toBe(ownerPreferenceID)
-      expect(result.docs[0].value).toEqual({ theme: 'dark' })
-      expect(unchanged.value).toEqual({ theme: 'light' })
-      expect(unchanged.user).toEqual({ relationTo: slug, value: otherUser.id })
+      expect(response.status).toBe(403)
+      expect(await findPreferenceValues()).toEqual([{ theme: 'light' }, { theme: 'light' }])
     })
   })
 
@@ -199,6 +210,65 @@ describe('Auth', () => {
       })
 
       expect(totalDocs).toBe(0)
+    })
+
+    describe('whose preference is being written', () => {
+      const key = 'written-while-deleted'
+      const createdUserIDs: (number | string)[] = []
+
+      afterEach(async () => {
+        for (const id of createdUserIDs) {
+          await payload.delete({ collection: slug, where: { id: { equals: id } } })
+        }
+        createdUserIDs.length = 0
+
+        await payload.delete({ collection: preferencesSlug, where: { key: { equals: key } } })
+      })
+
+      // Only Postgres locks the user that a write of a preference reads
+      it.runIf(process.env.PAYLOAD_DATABASE?.startsWith('postgres'))(
+        'should wait for the write, then delete them',
+        async () => {
+          const user = await payload.create({
+            collection: slug,
+            data: { email: 'preferences-deleted-while-written@example.com', password },
+          })
+          createdUserIDs.push(user.id)
+
+          const preference = {
+            key,
+            user: { relationTo: slug, value: user.id },
+            value: { theme: 'light' },
+          }
+          await payload.db.create({ collection: preferencesSlug, data: preference })
+
+          // As a write of the preference does: it holds the user, then writes the preference
+          const req = await createLocalReq({}, payload)
+          await initTransaction(req)
+          await payload.db.findOne({
+            collection: slug,
+            lock: true,
+            req,
+            where: { id: { equals: user.id } },
+          })
+
+          const deletion = Promise.allSettled([payload.delete({ id: user.id, collection: slug })])
+          // Long enough for the delete to reach the rows that it waits for
+          await wait(500)
+          await payload.db.upsert({
+            collection: preferencesSlug,
+            data: preference,
+            req,
+            where: { and: [{ key: { equals: key } }, { 'user.value': { equals: user.id } }] },
+          })
+          await commitTransaction(req)
+
+          expect((await deletion)[0].status).toBe('fulfilled')
+          expect(
+            await payload.count({ collection: slug, where: { id: { equals: user.id } } }),
+          ).toMatchObject({ totalDocs: 0 })
+        },
+      )
     })
   })
 
@@ -1364,6 +1434,174 @@ describe('Auth', () => {
           expect(totalDocs).toBe(0)
         })
 
+        describe('held by one user', () => {
+          const largestValuesHeld = MAX_PREFERENCE_BYTES_PER_USER / MAX_PREFERENCE_VALUE_BYTES
+          let holder: User
+          let holderToken: string
+
+          // Stores a value whose JSON, a quoted string, takes `bytes`
+          const setPreference = (preferenceKey: string, bytes: number) =>
+            restClient.POST(`/payload-preferences/${preferenceKey}`, {
+              body: JSON.stringify({ value: 'x'.repeat(bytes - 2) }),
+              headers: { Authorization: `JWT ${holderToken}` },
+            })
+
+          const findBytesHeld = async () =>
+            (
+              await payload.find({
+                collection: 'payload-preferences',
+                depth: 0,
+                pagination: false,
+                where: { 'user.value': { equals: holder.id } },
+              })
+            ).docs.reduce((bytes, { value }) => bytes + Buffer.byteLength(JSON.stringify(value)), 0)
+
+          const createHolderReq = () =>
+            createLocalReq({ user: { ...holder, collection: slug } }, payload)
+
+          // Writes a list's preferences as the admin's server does
+          const writeListPreferences = async (value: CollectionPreferences) =>
+            upsertPreferences<CollectionPreferences>({
+              key: `collection-${slug}`,
+              req: await createHolderReq(),
+              value,
+            })
+
+          const findListPreferences = async (collectionSlug: string) =>
+            (
+              await payload.find({
+                collection: 'payload-preferences',
+                depth: 0,
+                pagination: false,
+                where: {
+                  and: [
+                    { key: { equals: `collection-${collectionSlug}` } },
+                    { 'user.value': { equals: holder.id } },
+                  ],
+                },
+              })
+            ).docs.map(({ value }) => value)
+
+          beforeAll(async () => {
+            holder = await payload.create({
+              collection: slug,
+              data: { email: 'preferences-holder@example.com', password },
+            })
+            holderToken = (
+              await payload.login({ collection: slug, data: { email: holder.email, password } })
+            ).token!
+          })
+
+          // All but one of the largest values that a user holds together
+          beforeEach(async () => {
+            for (let index = 1; index < largestValuesHeld; index++) {
+              await setPreference(`largest-${index}`, MAX_PREFERENCE_VALUE_BYTES)
+            }
+          })
+
+          afterEach(async () => {
+            await payload.delete({
+              collection: 'payload-preferences',
+              where: { 'user.value': { equals: holder.id } },
+            })
+          })
+
+          afterAll(async () => {
+            await payload.delete({ id: holder.id, collection: slug })
+          })
+
+          it('should refuse a value that takes the values over the most a user holds together', async () => {
+            const lastThatFits = await setPreference('last', MAX_PREFERENCE_VALUE_BYTES)
+            const oneMore = await setPreference('one-more', 3)
+            const replacement = await setPreference('last', MAX_PREFERENCE_VALUE_BYTES)
+
+            expect(lastThatFits.status).toBe(200)
+            expect(oneMore.status).toBe(413)
+            expect(replacement.status).toBe(200)
+            expect(await findBytesHeld()).toBe(MAX_PREFERENCE_BYTES_PER_USER)
+          })
+
+          // Only Postgres locks the user that a write reads, so that its writes take turns
+          it.runIf(process.env.PAYLOAD_DATABASE?.startsWith('postgres'))(
+            'should not let values sent together take the values over the most a user holds together',
+            async () => {
+              const valuesThatFit = 2
+              const bytes = Math.floor(MAX_PREFERENCE_VALUE_BYTES / (valuesThatFit + 0.5))
+
+              const responses = await Promise.all(
+                Array.from({ length: 8 }, (_, index) => setPreference(`together-${index}`, bytes)),
+              )
+
+              expect(responses.filter(({ status }) => status === 200)).toHaveLength(valuesThatFit)
+              expect(responses.filter(({ status }) => status === 413)).toHaveLength(
+                responses.length - valuesThatFit,
+              )
+              expect(await findBytesHeld()).toBe(
+                MAX_PREFERENCE_BYTES_PER_USER - MAX_PREFERENCE_VALUE_BYTES + valuesThatFit * bytes,
+              )
+            },
+          )
+
+          it("should store a list's preferences that the admin's server writes, merged into those held", async () => {
+            const limited = await writeListPreferences({ limit: 10 })
+            const sorted = await writeListPreferences({ sort: 'email' })
+
+            expect(limited).toEqual({ limit: 10 })
+            expect(sorted).toEqual({ limit: 10, sort: 'email' })
+            expect(await findListPreferences(slug)).toEqual([{ limit: 10, sort: 'email' }])
+          })
+
+          it("should replace the preferences that the admin's server reads, where earlier writes left a list's twice", async () => {
+            for (const [age, limit] of [
+              [2000, 10],
+              [1000, 20],
+            ]) {
+              await payload.db.create({
+                collection: 'payload-preferences',
+                data: {
+                  createdAt: new Date(Date.now() - age!).toISOString(),
+                  key: `collection-${slug}`,
+                  user: { relationTo: slug, value: holder.id },
+                  value: { limit },
+                },
+              })
+            }
+
+            await writeListPreferences({ sort: 'email' })
+
+            expect(await writeListPreferences({})).toEqual({ limit: 20, sort: 'email' })
+          })
+
+          it("should not store a list's preferences that take the values over the most a user holds together, and still return them", async () => {
+            await setPreference('last', MAX_PREFERENCE_VALUE_BYTES)
+
+            const preferences = await writeListPreferences({ limit: 10 })
+
+            expect(preferences).toEqual({ limit: 10 })
+            expect(await findListPreferences(slug)).toEqual([])
+            expect(await findBytesHeld()).toBe(MAX_PREFERENCE_BYTES_PER_USER)
+          })
+
+          it('should refuse the table of a collection that does not exist, and store no preferences for it', async () => {
+            const req = await createHolderReq()
+
+            const table = await buildTableStateHandler({
+              collectionSlug: 'no-such-collection',
+              cookies: new Map(),
+              importMap: {},
+              locale: undefined,
+              orderableFieldName: undefined,
+              permissions: await getAccessResults({ req }),
+              query: { limit: 10 },
+              req,
+              user: req.user,
+            })
+
+            expect(table).toEqual({ errors: [{ message: 'Not Found' }] })
+            expect(await findListPreferences('no-such-collection')).toEqual([])
+          })
+        })
+
         it('should delete', async () => {
           const response = await restClient.DELETE(`/payload-preferences/${key}`, {
             headers: {
@@ -1555,8 +1793,17 @@ describe('Auth', () => {
           })
         })
 
-        const lockedMessage = 'This user is locked due to having too many failed login attempts.'
+        afterEach(() => {
+          vitest.restoreAllMocks()
+        })
+
         const incorrectMessage = 'The email or password provided is incorrect.'
+
+        const findLockedUser = async () =>
+          (await payload.db.findOne<User>({
+            collection: slug,
+            where: { email: { equals: userEmail } },
+          }))!
 
         it('should lock the user after too many attempts', async () => {
           const user1 = await tryLogin()
@@ -1565,7 +1812,7 @@ describe('Auth', () => {
 
           expect(user1.errors[0].message).toBe(incorrectMessage)
           expect(user2.errors[0].message).toBe(incorrectMessage)
-          expect(user3.errors[0].message).toBe(lockedMessage)
+          expect(user3.errors[0].message).toBe(incorrectMessage)
 
           const userResult = await payload.find({
             collection: slug,
@@ -1581,12 +1828,10 @@ describe('Auth', () => {
           const { lockUntil, loginAttempts } = userResult.docs[0]!
 
           expect(loginAttempts).toBe(2)
-          expect(lockUntil).toBeDefined()
+          expect(new Date(lockUntil!).getTime()).toBeGreaterThan(Date.now())
 
           const successfulLogin = await tryLogin(true)
-          expect(successfulLogin.errors?.[0].message).toBe(
-            'This user is locked due to having too many failed login attempts.',
-          )
+          expect(successfulLogin.errors?.[0].message).toBe(incorrectMessage)
         })
 
         it('should lock the user after too many parallel attempts', async () => {
@@ -1597,11 +1842,7 @@ describe('Auth', () => {
 
           expect(users).toHaveLength(tryLoginAttempts)
 
-          // Expect min. 8 locked message max. 2 incorrect messages.
-          const lockedMessages = users.filter(
-            (result) =>
-              result.status === 'fulfilled' && result.value?.errors?.[0]?.message === lockedMessage,
-          )
+          // A wrong password gets the same message once the user is locked
           const incorrectMessages = users.filter(
             (result) =>
               result.status === 'fulfilled' &&
@@ -1625,16 +1866,89 @@ describe('Auth', () => {
           // incrementing after maxLoginAttempts is reached. Since this is run in parallel, it can increment more than maxLoginAttempts, but it is not
           // expected to and can be less depending on the timing.
           expect(loginAttempts).toBeGreaterThan(3)
-          expect(lockUntil).toBeDefined()
+          expect(new Date(lockUntil!).getTime()).toBeGreaterThan(Date.now())
 
-          expect(incorrectMessages.length).toBeLessThanOrEqual(2)
-          expect(lockedMessages.length).toBeGreaterThanOrEqual(tryLoginAttempts - 2)
+          expect(incorrectMessages).toHaveLength(tryLoginAttempts)
 
           const successfulLogin = await tryLogin(true)
 
-          expect(successfulLogin.errors?.[0].message).toBe(
-            'This user is locked due to having too many failed login attempts.',
-          )
+          expect(successfulLogin.errors?.[0].message).toBe(incorrectMessage)
+        })
+
+        it('should restart the count at a wrong password sent after the lock expired', async () => {
+          await payload.db.updateOne({
+            collection: slug,
+            data: { lockUntil: new Date(Date.now() - 1000).toISOString(), loginAttempts: 2 },
+            where: { email: { equals: userEmail } },
+          })
+
+          await tryLogin()
+
+          const { lockUntil, loginAttempts } = await findLockedUser()
+
+          expect(loginAttempts).toBe(1)
+          expect(lockUntil).toBeNull()
+        })
+
+        it('should count each of the wrong passwords sent together after the lock expired, and lock the user again', async () => {
+          const tryLoginAttempts = 10
+
+          await payload.db.updateOne({
+            collection: slug,
+            data: { lockUntil: new Date(Date.now() - 1000).toISOString(), loginAttempts: 2 },
+            where: { email: { equals: userEmail } },
+          })
+
+          await Promise.all(Array.from({ length: tryLoginAttempts }, () => tryLogin()))
+
+          const { lockUntil, loginAttempts } = await findLockedUser()
+
+          expect(loginAttempts).toBe(tryLoginAttempts)
+          expect(new Date(lockUntil).getTime()).toBeGreaterThan(Date.now())
+
+          const successfulLogin = await tryLogin(true)
+
+          expect(successfulLogin.errors?.[0].message).toBe(incorrectMessage)
+        })
+
+        it('should refuse a user who does not exist, a wrong password and a locked user alike, each once the password is hashed', async () => {
+          const pbkdf2 = vitest.spyOn(crypto, 'pbkdf2')
+
+          const signIn = async (data: { email: string; password: string }) => {
+            pbkdf2.mockClear()
+
+            const response = await restClient.POST(`/${slug}/login`, { body: JSON.stringify(data) })
+
+            return {
+              body: await response.json(),
+              hashes: pbkdf2.mock.calls.map(([, , iterations, keyLength]) => ({
+                iterations,
+                keyLength,
+              })),
+              status: response.status,
+            }
+          }
+
+          const unknownUser = await signIn({ email: 'no-user@me.com', password: 'bad' })
+          const wrongPassword = await signIn({ email: userEmail, password: 'bad' })
+
+          await payload.db.updateOne({
+            collection: slug,
+            data: { lockUntil: new Date(Date.now() + 600 * 1000).toISOString(), loginAttempts: 2 },
+            where: { email: { equals: userEmail } },
+          })
+
+          const lockedUser = await signIn({ email: userEmail, password: 'bad' })
+          const lockedUserWithPassword = await signIn({ email: userEmail, password })
+
+          expect(wrongPassword).toStrictEqual({
+            body: { errors: [{ message: incorrectMessage }] },
+            hashes: [{ iterations: payload.config.auth.passwordHashIterations, keyLength: 32 }],
+            status: 401,
+          })
+          expect(unknownUser).toStrictEqual(wrongPassword)
+          expect(lockedUser).toStrictEqual(wrongPassword)
+          expect(lockedUserWithPassword).toStrictEqual(wrongPassword)
         })
 
         it('ensure that login session expires if max login attempts is reached within narrow time-frame', async () => {
@@ -2805,9 +3119,7 @@ describe('Auth', () => {
           expect(failedLogin).toBeUndefined()
         } catch (error) {
           // eslint-disable-next-line vitest/no-conditional-expect
-          expect((error as Error).message).toBe(
-            'This user is locked due to having too many failed login attempts.',
-          )
+          expect((error as Error).message).toBe('The email or password provided is incorrect.')
         }
 
         const userQuery = await payload.find({
@@ -3005,8 +3317,9 @@ describe('Auth', () => {
         await expect(checkPassword('wrong-password')).rejects.toThrow(
           'The email or password provided is incorrect.',
         )
+        // locked: the right password is refused as a wrong one is
         await expect(checkPassword(password)).rejects.toThrow(
-          'This user is locked due to having too many failed login attempts.',
+          'The email or password provided is incorrect.',
         )
       })
 
@@ -3043,7 +3356,7 @@ describe('Auth', () => {
         expect(stored?.loginAttempts).toStrictEqual(locked?.loginAttempts)
         expect(stored?.lockUntil).toStrictEqual(locked?.lockUntil)
         await expect(attemptLogin(created.email, password)).rejects.toThrow(
-          'This user is locked due to having too many failed login attempts.',
+          'The email or password provided is incorrect.',
         )
       })
 
@@ -3113,7 +3426,7 @@ describe('Auth', () => {
             data: { email: created.email, password },
             req: await createLocalReq({}, payload),
           }),
-        ).rejects.toThrow('This user is locked due to having too many failed login attempts.')
+        ).rejects.toThrow('The email or password provided is incorrect.')
       })
 
       it('should not log in a locked user authenticated without a password', async () => {
@@ -3132,7 +3445,7 @@ describe('Auth', () => {
             req: await createLocalReq({}, payload),
             user: user!,
           }),
-        ).rejects.toThrow('This user is locked due to having too many failed login attempts.')
+        ).rejects.toThrow('The email or password provided is incorrect.')
 
         const stored = await payload.db.findOne<User>({
           collection: slug,

@@ -8,12 +8,7 @@ import type { PayloadRequest, Where } from '../../types/index.js'
 
 import { buildAfterOperation } from '../../collections/operations/utilities/buildAfterOperation.js'
 import { buildBeforeOperation } from '../../collections/operations/utilities/buildBeforeOperation.js'
-import {
-  AuthenticationError,
-  LockedAuth,
-  UnverifiedEmail,
-  ValidationError,
-} from '../../errors/index.js'
+import { AuthenticationError, UnverifiedEmail, ValidationError } from '../../errors/index.js'
 import { commitTransaction, Forbidden, initTransaction } from '../../index.js'
 import { appendNonTrashedFilter } from '../../utilities/appendNonTrashedFilter.js'
 import { killTransaction } from '../../utilities/killTransaction.js'
@@ -51,7 +46,8 @@ type CheckLoginPermissionArgs<TSlug extends AuthCollectionSlug> = {
 }
 
 /**
- * Throws an error if the user is locked or does not exist.
+ * Throws an error if the user is locked or does not exist: the error of a wrong password, so that
+ * whoever signs in can't tell which accounts exist or are locked.
  * This does not check the login attempts, only the lock status. Whoever increments login attempts
  * is responsible for locking the user properly, not whoever checks the login permission.
  */
@@ -60,12 +56,8 @@ export const checkLoginPermission = <TSlug extends AuthCollectionSlug>({
   req,
   user,
 }: CheckLoginPermissionArgs<TSlug>) => {
-  if (!user) {
+  if (!user || isUserLocked(new Date(user.lockUntil))) {
     throw new AuthenticationError(req.t, Boolean(loggingInWithUsername))
-  }
-
-  if (isUserLocked(new Date(user.lockUntil))) {
-    throw new LockedAuth(req.t)
   }
 }
 
@@ -85,7 +77,9 @@ type AuthenticateWithPasswordArgs<TSlug extends AuthCollectionSlug> = {
 /**
  * Finds the user that the email or username names and checks their password, as login does.
  * Unless `confirmation`, a wrong password counts towards `maxLoginAttempts` and a locked user is
- * refused. No session starts: `loginUser` starts one.
+ * refused. A user who doesn't exist, a locked user and a wrong password are refused with the same
+ * `AuthenticationError`, once the password has been hashed. No session starts: `loginUser` starts
+ * one.
  */
 export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>({
   collection: { config: collectionConfig },
@@ -190,29 +184,32 @@ export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>
     where: whereConstraint,
   })
 
-  let user = (await payload.db.findOne<TypedUser>({
+  let user = await payload.db.findOne<TypedUser>({
     collection: collectionConfig.slug,
     req,
     where: whereConstraint,
-  })) as TypedUser
+  })
 
-  if (!confirmation) {
-    checkLoginPermission({
-      loggingInWithUsername: Boolean(canLoginWithUsername && sanitizedUsername),
-      req,
-      user,
-    })
-  } else if (!user) {
-    throw new AuthenticationError(req.t, Boolean(canLoginWithUsername && sanitizedUsername))
-  }
-
-  const authenticatedHash = user.hash
-  const authenticatedSalt = user.salt
+  const authenticatedHash = user?.hash
+  const authenticatedSalt = user?.salt
+  // The password of a user who doesn't exist or is locked is hashed too, so that every refusal
+  // below takes the time of a wrong password
   const authResult = await authenticateLocalStrategy({
     doc: user,
     password,
     passwordHashIterations: payload.config.auth.passwordHashIterations,
   })
+
+  const isLoggingInWithUsername = isLoginWithUsername({ collectionConfig, data })
+
+  if (!user) {
+    throw new AuthenticationError(req.t, isLoggingInWithUsername)
+  }
+
+  if (!confirmation) {
+    checkLoginPermission({ loggingInWithUsername: isLoggingInWithUsername, req, user })
+  }
+
   user = sanitizeInternalFields(user)
 
   if (!authResult) {
@@ -222,16 +219,9 @@ export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>
         payload: req.payload,
         user,
       })
-
-      // Re-check login permissions and max attempts after incrementing attempts, in case parallel updates occurred
-      checkLoginPermission({
-        loggingInWithUsername: Boolean(canLoginWithUsername && sanitizedUsername),
-        req,
-        user,
-      })
     }
 
-    throw new AuthenticationError(req.t)
+    throw new AuthenticationError(req.t, isLoggingInWithUsername)
   }
 
   if (
@@ -277,6 +267,11 @@ export const authenticateWithPassword = async <TSlug extends AuthCollectionSlug>
 type LoginUserArgs = {
   collection: Collection
   /**
+   * For a login with a username: a locked user is then refused in a username's words, as
+   * `authenticateWithPassword` refuses that login.
+   */
+  loggingInWithUsername?: boolean
+  /**
    * For a sign-in that doesn't prove the password, such as a passkey's. The lock that wrong
    * passwords set doesn't refuse it, and it leaves the login attempts as they are, so the lock still
    * refuses the password for its whole time.
@@ -298,10 +293,11 @@ export type LoginUserResult = {
  * Logs in a user who is already authenticated, by `authenticateWithPassword` or any other way, as
  * login does: adds a session, resets the login attempts unless `passwordless`, signs a token
  * and runs the `beforeLogin` and `afterLogin` hooks. Throws if the user has not verified their
- * email or, unless `passwordless`, is locked.
+ * email or, unless `passwordless`, is locked: a locked user gets a wrong password's error.
  */
 export const loginUser = async ({
   collection: { config: collectionConfig },
+  loggingInWithUsername,
   passwordless = false,
   req,
   req: {
@@ -344,6 +340,7 @@ export const loginUser = async ({
       user.loginAttempts = loginAttempts
 
       checkLoginPermission({
+        loggingInWithUsername,
         req,
         user,
       })
@@ -491,11 +488,18 @@ export const loginOperation = async <TSlug extends AuthCollectionSlug>(
       where: { id: { equals: authenticatedUser.id } },
     })
 
+    const isLoggingInWithUsername = isLoginWithUsername({ collectionConfig, data })
+
     if (stored?.hash !== authenticatedUser.hash || stored?.salt !== authenticatedUser.salt) {
-      throw new AuthenticationError(req.t)
+      throw new AuthenticationError(req.t, isLoggingInWithUsername)
     }
 
-    login = await loginUser({ collection, req, user: authenticatedUser })
+    login = await loginUser({
+      collection,
+      loggingInWithUsername: isLoggingInWithUsername,
+      req,
+      user: authenticatedUser,
+    })
 
     // /////////////////////////////////////
     // afterRead - Fields
@@ -551,4 +555,23 @@ export const loginOperation = async <TSlug extends AuthCollectionSlug>(
     await killTransaction(args.req)
     throw error
   }
+}
+
+/**
+ * Whether a login names its user by username. Every refusal of that login then has a username's
+ * words, so that none of them can be told from another.
+ */
+function isLoginWithUsername<TSlug extends AuthCollectionSlug>({
+  collectionConfig,
+  data,
+}: {
+  collectionConfig: Collection['config']
+  data: AuthOperationsFromCollectionSlug<TSlug>['login']
+}): boolean {
+  return (
+    getLoginOptions(collectionConfig.auth.loginWithUsername).canLoginWithUsername &&
+    'username' in data &&
+    typeof data.username === 'string' &&
+    data.username.trim() !== ''
+  )
 }
