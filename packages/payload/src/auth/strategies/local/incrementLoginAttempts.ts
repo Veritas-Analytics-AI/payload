@@ -26,22 +26,31 @@ export const incrementLoginAttempts = async ({
   let updatedLockUntil: null | string = null
   let updatedLoginAttempts: null | number = null
 
-  if (user.lockUntil && !isUserLocked(new Date(user.lockUntil))) {
-    // Expired lock, restart count at 1
-    const updatedUser = await payload.db.updateOne({
-      id: user.id,
-      collection: collection.slug,
-      data: {
-        lockUntil: null,
-        loginAttempts: 1,
-      },
-      select: {
-        lockUntil: true,
-        loginAttempts: true,
-      },
-    })
-    updatedLockUntil = updatedUser.lockUntil
-    updatedLoginAttempts = updatedUser.loginAttempts
+  const hasExpiredLock = Boolean(user.lockUntil && !isUserLocked(new Date(user.lockUntil)))
+
+  // Expired lock, restart count at 1. Only the first of the attempts that read this lock restarts
+  // it: the others find it gone, and are counted on top of that 1 below.
+  const restartedUser = hasExpiredLock
+    ? await payload.db.updateOne({
+        collection: collection.slug,
+        data: {
+          lockUntil: null,
+          loginAttempts: 1,
+        },
+        select: {
+          lockUntil: true,
+          loginAttempts: true,
+        },
+        where: {
+          id: { equals: user.id },
+          lockUntil: { equals: user.lockUntil },
+        },
+      })
+    : null
+
+  if (restartedUser) {
+    updatedLockUntil = restartedUser.lockUntil
+    updatedLoginAttempts = restartedUser.loginAttempts
     user.lockUntil = updatedLockUntil
   } else {
     const data: JsonObject = {
@@ -50,8 +59,12 @@ export const incrementLoginAttempts = async ({
       },
     }
 
+    // The attempts read with an expired lock are those before the restart: the checks of the
+    // stored count below lock the account
     const willReachMaxAttempts =
-      typeof user.loginAttempts === 'number' && user.loginAttempts + 1 >= maxLoginAttempts
+      !hasExpiredLock &&
+      typeof user.loginAttempts === 'number' &&
+      user.loginAttempts + 1 >= maxLoginAttempts
     // Lock the account if at max attempts and not already locked
     if (willReachMaxAttempts) {
       const lockUntil = new Date(currentTime + lockTime).toISOString()
