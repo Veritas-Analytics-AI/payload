@@ -383,6 +383,37 @@ describe('Versions', () => {
         .toMatchObject({ _status: 'published', title: 'Historical' })
     })
 
+    test('should show the API error message when a restore is refused', async () => {
+      const doc = await payload.create({
+        collection: disablePublishSlug,
+        data: { _status: 'published', title: 'Historical' },
+        overrideAccess: true,
+      })
+      const { docs } = await payload.findVersions({
+        collection: disablePublishSlug,
+        limit: 1,
+        overrideAccess: true,
+        sort: '-updatedAt',
+        where: { parent: { equals: doc.id } },
+      })
+
+      await payload.update({
+        id: doc.id,
+        collection: disablePublishSlug,
+        data: { _status: 'draft', title: 'Current' },
+        draft: true,
+        overrideAccess: true,
+      })
+
+      await page.goto(disablePublishURL.version(doc.id, docs[0]!.id))
+      await page.getByRole('button', { name: 'Restore this version', exact: true }).click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click()
+
+      await expect(
+        page.locator('.payload-toast-item:has-text("You are not allowed to perform this action.")'),
+      ).toBeVisible()
+    })
+
     test('should restore version with correct data', async () => {
       await page.goto(url.create)
       await waitForFormReady(page)
