@@ -6,6 +6,7 @@ import {
   deepCopyObjectSimpleWithoutReactComponents,
   generateObjectIdHex,
   isValidObjectIdHex,
+  reduceFieldsToValues,
 } from 'payload/shared'
 
 import type { FieldAction } from './types.js'
@@ -226,7 +227,10 @@ export function fieldReducer(state: FormState, action: FieldAction): FormState {
         incomingState: serverState,
       })
 
-      prevStateRef.current = newState
+      // A value changed during the request is not sent yet: the form only sends a state that differs from `prevStateRef`
+      if (dequal(reduceFieldsToValues(state), reduceFieldsToValues(prevStateRef.current))) {
+        prevStateRef.current = newState
+      }
 
       return newState
     }
