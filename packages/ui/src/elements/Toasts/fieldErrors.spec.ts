@@ -44,4 +44,29 @@ describe('createErrorsFromMessage', () => {
       message: 'Invalid (3):',
     })
   })
+
+  it('should keep each line whole when the errors are on separate lines', () => {
+    const result = createErrorsFromMessage(
+      'Invalid configuration:\nfield_a: expected a number, quantity, or date\nfield_b: expected a number, received text',
+    )
+
+    expect(result).toEqual({
+      errors: [
+        'field_a: expected a number, quantity, or date',
+        'field_b: expected a number, received text',
+      ],
+      message: 'Invalid configuration (2):',
+    })
+  })
+
+  it('should keep a single error on its own line whole', () => {
+    const result = createErrorsFromMessage(
+      'Invalid configuration:\nfield_a: expected a number, quantity, or date',
+    )
+
+    expect(result).toEqual({
+      errors: ['field_a: expected a number, quantity, or date'],
+      message: 'Invalid configuration: ',
+    })
+  })
 })
