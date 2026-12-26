@@ -43,7 +43,11 @@ export function createErrorsFromMessage(message: string): {
     }
   }
 
-  const errors = errorsString.split(',').map((error) => error.replaceAll(' > ', ' → ').trim())
+  // Errors on lines of their own are sentences, which can hold commas.
+  const errors = errorsString
+    .trim()
+    .split(errorsString.includes('\n') ? '\n' : ',')
+    .map((error) => error.replaceAll(' > ', ' → ').trim())
 
   if (errors.length === 1) {
     return {
