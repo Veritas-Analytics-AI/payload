@@ -31,6 +31,7 @@ import { AdminUrlUtil } from '../__helpers/shared/adminUrlUtil.js'
 import { initPayloadE2ENoConfig } from '../__helpers/shared/initPayloadE2ENoConfig.js'
 import { TEST_TIMEOUT, TEST_TIMEOUT_LONG } from '../playwright.config.js'
 import { autosavePostsSlug } from './collections/Autosave/index.js'
+import { conditionsSlug } from './collections/Conditions/index.js'
 import { postsSlug } from './collections/Posts/index.js'
 
 const { describe, beforeEach, afterEach } = test
@@ -294,6 +295,36 @@ test.describe('Form State', () => {
 
     await expect(titleField).toHaveValue(updatedTitle)
     await expect(page.locator('.doc-header__title')).toHaveText(updatedTitle)
+  })
+
+  test('should send a change made right before the previous form state request is answered', async () => {
+    const conditionsUrl = new AdminUrlUtil(serverURL, conditionsSlug)
+    const showField = page.locator('#field-showField')
+    const conditionalField = page.locator('#field-conditionalRowField')
+
+    await page.goto(conditionsUrl.create)
+    await waitForFormReady(page)
+    await showField.check()
+    await expect(conditionalField).toBeVisible()
+
+    let isFirstRequest = true
+
+    await page.route(conditionsUrl.create, async (route) => {
+      if (route.request().method() !== 'POST' || !isFirstRequest) {
+        await route.continue()
+        return
+      }
+
+      isFirstRequest = false
+      const response = await route.fetch()
+      await showField.uncheck()
+      await route.fulfill({ response })
+    })
+
+    await conditionalField.fill('Text')
+    await expect(conditionalField).toBeHidden()
+
+    await page.unroute(conditionsUrl.create)
   })
 
   // TODO: This test is not very reliable but would be really nice to have
